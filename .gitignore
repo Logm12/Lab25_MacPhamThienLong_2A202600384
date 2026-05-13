@@ -4,5 +4,18 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 *.pyc
-reports/metrics.json
-reports/final_report.md
+# Include reports as deliverables
+# reports/metrics.json
+# reports/final_report.md
+
+# Ignored heavy/temp folders
+antigravity-awesome-skills/plugins/antigravity-awesome-skills
+antigravity-awesome-skills/
+.idea/
+.vscode/
+.DS_Store
+*.log
+*.tmp
+*.bak
+dump/
+cached/

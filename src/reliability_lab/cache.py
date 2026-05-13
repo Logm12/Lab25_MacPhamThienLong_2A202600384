@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -53,32 +54,59 @@ class ResponseCache:
         self.ttl_seconds = ttl_seconds
         self.similarity_threshold = similarity_threshold
         self._entries: list[CacheEntry] = []
+        self.false_hit_log: list[dict[str, object]] = []
+        self._lock = threading.Lock()
 
     def get(self, query: str) -> tuple[str | None, float]:
-        best_value: str | None = None
-        best_score = 0.0
-        now = time.time()
-        self._entries = [e for e in self._entries if now - e.created_at <= self.ttl_seconds]
-        for entry in self._entries:
-            score = self.similarity(query, entry.key)
-            if score > best_score:
-                best_score = score
-                best_value = entry.value
-        if best_score >= self.similarity_threshold:
-            return best_value, best_score
-        return None, best_score
+        if _is_uncacheable(query):
+            return None, 0.0
+
+        with self._lock:
+            best_value: str | None = None
+            best_key: str | None = None
+            best_score = 0.0
+            now = time.time()
+            self._entries = [e for e in self._entries if now - e.created_at <= self.ttl_seconds]
+            
+            for entry in self._entries:
+                score = self.similarity(query, entry.key)
+                if score > best_score:
+                    best_score = score
+                    best_value = entry.value
+                    best_key = entry.key
+            
+            if best_score >= self.similarity_threshold:
+                if best_key and _looks_like_false_hit(query, best_key):
+                    self.false_hit_log.append({"query": query, "cached_key": best_key, "score": best_score})
+                    return None, best_score
+                return best_value, best_score
+                
+            return None, best_score
 
     def set(self, query: str, value: str, metadata: dict[str, str] | None = None) -> None:
-        self._entries.append(CacheEntry(query, value, time.time(), metadata or {}))
+        if _is_uncacheable(query):
+            return
+        with self._lock:
+            self._entries.append(CacheEntry(query, value, time.time(), metadata or {}))
 
     @staticmethod
     def similarity(a: str, b: str) -> float:
-        """Very small baseline similarity using token overlap.
+        """Improved similarity using character trigram Jaccard overlap."""
+        if not a or not b:
+            return 0.0
+        
+        s1 = a.lower().strip()
+        s2 = b.lower().strip()
+        if s1 == s2:
+            return 1.0
+            
+        def get_trigrams(text: str) -> set[str]:
+            if len(text) < 3:
+                return {text}
+            return {text[i : i + 3] for i in range(len(text) - 2)}
 
-        TODO(student): Improve with embeddings or a deterministic vectorizer.
-        """
-        left = set(a.lower().split())
-        right = set(b.lower().split())
+        left = get_trigrams(s1)
+        right = get_trigrams(s2)
         if not left or not right:
             return 0.0
         return len(left & right) / len(left | right)
@@ -133,31 +161,50 @@ class SharedRedisCache:
             return False
 
     def get(self, query: str) -> tuple[str | None, float]:
-        """Look up a cached response from Redis.
+        if _is_uncacheable(query):
+            return None, 0.0
 
-        TODO(student): Implement cache lookup.  Suggested steps:
-        1. Return (None, 0.0) if _is_uncacheable(query)
-        2. Build exact-match key: f"{self.prefix}{self._query_hash(query)}"
-        3. Try self._redis.hget(key, "response") — if found return (response, 1.0)
-        4. Otherwise self._redis.scan_iter(f"{self.prefix}*") to iterate all cached keys
-        5. For each key, HGET "query" field and compute
-           ResponseCache.similarity(query, cached_query)
-        6. Track best match that is >= self.similarity_threshold
-        7. Before returning a match, check _looks_like_false_hit(); if true,
-           append to self.false_hit_log and return (None, best_score)
-        """
-        return None, 0.0
+        # Phase A: Exact match lookup (Fast path)
+        exact_key = f"{self.prefix}{self._query_hash(query)}"
+        cached_exact = self._redis.hget(exact_key, "response")
+        if cached_exact:
+            # Optional: Double check false hit logic for exact too? Doc suggests standard process.
+            if _looks_like_false_hit(query, query): # This would theoretically return false, which is correct.
+                return None, 1.0
+            return cached_exact, 1.0
+
+        # Phase B: Similarity search scanning
+        best_response: str | None = None
+        best_q: str | None = None
+        best_score = 0.0
+
+        for key in self._redis.scan_iter(f"{self.prefix}*"):
+            data = self._redis.hgetall(key)
+            if not data or "query" not in data or "response" not in data:
+                continue
+            
+            candidate_query = data["query"]
+            score = ResponseCache.similarity(query, candidate_query)
+            if score > best_score:
+                best_score = score
+                best_q = candidate_query
+                best_response = data["response"]
+        
+        if best_score >= self.similarity_threshold:
+            if best_q and _looks_like_false_hit(query, best_q):
+                self.false_hit_log.append({"query": query, "cached_key": best_q, "score": best_score})
+                return None, best_score
+            return best_response, best_score
+
+        return None, best_score
 
     def set(self, query: str, value: str, metadata: dict[str, str] | None = None) -> None:
-        """Store a response in Redis with TTL.
-
-        TODO(student): Implement cache storage.  Suggested steps:
-        1. Return immediately if _is_uncacheable(query)
-        2. Build key: f"{self.prefix}{self._query_hash(query)}"
-        3. self._redis.hset(key, mapping={"query": query, "response": value})
-        4. self._redis.expire(key, self.ttl_seconds)
-        """
-        pass
+        if _is_uncacheable(query):
+            return
+        
+        cache_key = f"{self.prefix}{self._query_hash(query)}"
+        self._redis.hset(cache_key, mapping={"query": query, "response": value})
+        self._redis.expire(cache_key, self.ttl_seconds)
 
     def flush(self) -> None:
         """Remove all entries with this cache prefix (for testing)."""
